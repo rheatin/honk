@@ -275,6 +275,16 @@ fn dispatch_datagram(
         let message = message.map_err(|error| FatalError::MalformedMessage {
             error: error.to_string(),
         })?;
+        if message.message_type == netlink::NLMSG_ERROR {
+            // The kernel reports errors for earlier messages on this socket
+            // (and ACKs) as NLMSG_ERROR frames; they carry no packet. The
+            // common case is a verdict for a packet the kernel had already
+            // flushed: a reload teardown drops every held packet, so each
+            // late verdict earns a -ENOENT reply here. Failing the listener
+            // over a packet that no longer exists takes the whole gateway
+            // down for a no-op, so skip the frame and keep dispatching.
+            continue;
+        }
         let expected_type = (netlink::NFNL_SUBSYS_QUEUE << 8) | NFQA_MSG_PACKET;
         if message.message_type != expected_type {
             return Err(FatalError::UnexpectedMessage {
@@ -520,6 +530,61 @@ mod tests {
             assert_eq!(&attributes[0].payload[4..], &packet_id.to_be_bytes());
         }
         assert!(receive_exact(peer.as_raw_fd()).unwrap().is_none());
+    }
+
+    fn nlmsg_error_message(error: i32, sequence: u32) -> Vec<u8> {
+        let mut message = Vec::new();
+        let start =
+            netlink::put_message_header(&mut message, netlink::NLMSG_ERROR, 0, sequence, 0, 0);
+        message[start + 16..start + 20].copy_from_slice(&error.to_ne_bytes());
+        netlink::seal_message(&mut message, start);
+        message
+    }
+
+    #[test]
+    fn nlmsg_error_frame_is_skipped_and_following_packet_is_processed() {
+        let (socket, _peer, mut fatal) = QueueSocket::for_test();
+        let tracker = GuardTracker::new();
+        let (sender, events) = std::sync::mpsc::channel();
+        let callback: PacketCallback = Arc::new(move |event, mut guard| {
+            guard.accept(0x400).unwrap();
+            sender.send(event).unwrap();
+        });
+        let mut datagram = nlmsg_error_message(-libc::ENOENT, 7);
+        datagram.extend_from_slice(&queued_udp_message(21, 12, 0));
+
+        dispatch_datagram(
+            Bytes::from(datagram),
+            Instant::now(),
+            &socket,
+            &callback,
+            &tracker,
+        )
+        .expect("an NLMSG_ERROR frame is not a queue protocol failure");
+
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            PacketEvent::Datagram(_)
+        ));
+        assert!(fatal.try_recv().is_err());
+    }
+
+    #[test]
+    fn datagram_with_only_an_nlmsg_error_is_not_fatal() {
+        let (socket, _peer, _fatal) = QueueSocket::for_test();
+        let tracker = GuardTracker::new();
+        let callback: PacketCallback =
+            Arc::new(|_, _| panic!("an NLMSG_ERROR frame must not be dispatched"));
+        for error in [0, -libc::ENOENT] {
+            dispatch_datagram(
+                Bytes::from(nlmsg_error_message(error, 3)),
+                Instant::now(),
+                &socket,
+                &callback,
+                &tracker,
+            )
+            .expect("a lone NLMSG_ERROR datagram is not a queue protocol failure");
+        }
     }
 
     #[test]
