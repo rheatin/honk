@@ -365,13 +365,14 @@ jobs:
           \`\`\`
           EOF
 
-          # Move rolling tag to current commit (does not match v* or debug.* so upstream release.yml does not fire).
-          git tag -f "$RELEASE_TAG" "$GITHUB_SHA"
-          git push -f origin "refs/tags/${RELEASE_TAG}"
-
           title="OpenWrt ${OPENWRT_VERSION} x86_64 (${{ steps.version.outputs.describe }})"
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            # Move rolling tag via GitHub API (GITHUB_TOKEN cannot git-push refs containing .github/workflows/ commits).
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${RELEASE_TAG}" \
+              -f sha="${GITHUB_SHA}" \
+              -F force=true >/dev/null
+
             # Prune previous versioned honk-*.apk assets so only the latest APK is attached.
             old_apks="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -E '^honk-.*\.apk$' || true)"
             for asset in $old_apks; do
@@ -386,10 +387,12 @@ jobs:
               --clobber
             gh release edit "$RELEASE_TAG" --title "$title" --notes-file "$notes"
           else
+            # Let Releases API create both the rolling tag and release (no git push needed).
             gh release create "$RELEASE_TAG" \
               "$dist/$APK_NAME" \
               "$dist/honk-core-x86_64-musl.tar.gz" \
               "$dist/SHA256SUMS" \
+              --target "${GITHUB_SHA}" \
               --title "$title" \
               --notes-file "$notes" \
               --prerelease
