@@ -3,15 +3,11 @@ name: OpenWrt 25.12 x86_64 APK Release
 on:
   workflow_dispatch:
   push:
+    tags:
+      - 'v*'
+  pull_request:
     branches: [main]
-    paths:
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
-      - 'crates/**'
-      - 'ci/**'
-      - '.github/ci/pins.env'
-      - '.github/workflows/openwrt-apk.yml'
+    types: [closed]
 
 permissions:
   contents: write
@@ -28,6 +24,7 @@ env:
 
 jobs:
   build-and-release:
+    if: github.event_name != 'pull_request' || github.event.pull_request.merged == true
     name: Build patched honk-core + OpenWrt 25.12 x86_64 APK
     runs-on: ubuntu-24.04
     timeout-minutes: 60

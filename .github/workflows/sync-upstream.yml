@@ -2,8 +2,8 @@ name: Sync Upstream (daeuniverse/honk)
 
 on:
   schedule:
-    # Daily at 19:30 UTC (03:30 UTC+8)
-    - cron: '30 19 * * *'
+    # Twice weekly: Tue & Fri at 19:30 UTC (Wed & Sat 03:30 UTC+8)
+    - cron: '30 19 * * 2,5'
   workflow_dispatch:
 
 permissions:
