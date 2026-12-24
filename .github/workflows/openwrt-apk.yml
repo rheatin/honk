@@ -1,0 +1,410 @@
+name: OpenWrt 25.12 x86_64 APK Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'ci/**'
+      - '.github/ci/pins.env'
+      - '.github/workflows/openwrt-apk.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: openwrt-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  OPENWRT_VERSION: '25.12.6'
+  OPENWRT_SDK_IMAGE: 'ghcr.io/openwrt/sdk:x86_64-25.12.6'
+  RELEASE_TAG: 'openwrt-latest'
+
+jobs:
+  build-and-release:
+    name: Build patched honk-core + OpenWrt 25.12 x86_64 APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Fetch upstream version tags and resolve package version
+        id: version
+        run: |
+          set -euo pipefail
+
+          # Keep version reporting aligned with upstream v* tags without pushing v* tags to the fork.
+          git fetch --force https://github.com/daeuniverse/honk.git 'refs/tags/v*:refs/tags/v*' || true
+
+          describe="$(git describe --tags --always --match 'v*' HEAD)"
+          short_sha="$(git rev-parse --short=12 HEAD)"
+          source .github/ci/pins.env
+
+          if [[ "$describe" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-(alpha|beta|pre|rc)\.([0-9]+))?-([0-9]+)-g[0-9a-f]+$ ]]; then
+            base="${BASH_REMATCH[1]}"
+            pre_kind="${BASH_REMATCH[3]}"
+            pre_num="${BASH_REMATCH[4]}"
+            ahead="${BASH_REMATCH[5]}"
+            pkg_ver="$base"
+            [[ -n "$pre_kind" ]] && pkg_ver+="_${pre_kind}${pre_num}"
+            [[ "$ahead" != "0" ]] && pkg_ver+="_p${ahead}"
+          elif [[ "$describe" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-(alpha|beta|pre|rc)\.([0-9]+))?$ ]]; then
+            base="${BASH_REMATCH[1]}"
+            pre_kind="${BASH_REMATCH[3]}"
+            pre_num="${BASH_REMATCH[4]}"
+            pkg_ver="$base"
+            [[ -n "$pre_kind" ]] && pkg_ver+="_${pre_kind}${pre_num}"
+          else
+            pkg_ver="0.1.0_git$(date -u +%Y%m%d)"
+          fi
+
+          echo "describe=${describe}" >> "$GITHUB_OUTPUT"
+          echo "pkg_version=${pkg_ver}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${short_sha}" >> "$GITHUB_OUTPUT"
+          echo "doona_version=${DOONA_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved describe=${describe}, PKG_VERSION=${pkg_ver}, doona=${DOONA_VERSION}"
+
+      - name: Read pinned Rust toolchains
+        id: toolchain
+        run: |
+          set -euo pipefail
+          echo "stable=$(grep -oP '^channel\s*=\s*\"\K[^\"]+' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+          echo "ebpf=$(grep -oP '^channel\s*=\s*\"\K[^\"]+' crates/honk-ebpf/rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ steps.toolchain.outputs.stable }}
+
+      - name: Install Rust nightly (for eBPF objects)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ steps.toolchain.outputs.ebpf }}
+          components: rust-src, llvm-tools
+
+      - name: Cache eBPF Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: openwrt-ebpf-${{ steps.toolchain.outputs.ebpf }}
+          cache-on-failure: true
+          workspaces: |
+            crates/honk-ebpf -> target
+
+      - name: Cache workspace Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: openwrt-x86_64-musl-full
+          cache-on-failure: true
+
+      - name: Run honk-nfqueue unit tests
+        run: cargo test -p honk-nfqueue --lib
+
+      - name: Install zstd and pinned bpf-linker
+        run: |
+          set -euo pipefail
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=5 update
+            sudo apt-get -o Acquire::Retries=5 install -y zstd
+          fi
+          source .github/ci/pins.env
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/bpf-linker.tar.zst" \
+            "https://github.com/aya-rs/bpf-linker/releases/download/v${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          echo "${BPF_LINKER_SHA256}  $RUNNER_TEMP/bpf-linker.tar.zst" | sha256sum -c -
+          zstd -dc "$RUNNER_TEMP/bpf-linker.tar.zst" | tar -xf - -C "$CARGO_HOME/bin"
+          bpf-linker --version
+
+      - name: Build and verify eBPF objects
+        run: |
+          set -euo pipefail
+          sh ci/ebpf-objects.sh build legacy-tc
+          sh ci/ebpf-objects.sh verify legacy-tc
+          echo "HONK_EBPF_PREBUILT_DIR=$GITHUB_WORKSPACE/crates/honk-ebpf/target/bpfel-unknown-none/release/prebuilt" >> "$GITHUB_ENV"
+
+      - name: Fetch pinned doona embedded UI
+        run: |
+          set -euo pipefail
+          dir="$(ci/fetch-doona.sh "$RUNNER_TEMP/doona/standard")"
+          echo "HONK_DOONA_DIR=${dir}" >> "$GITHUB_ENV"
+          echo "Embedded doona UI directory: ${dir}"
+
+      - name: Build static honk-core (x86_64-unknown-linux-musl, full + embedded doona)
+        run: |
+          set -euo pipefail
+          ci/build-musl.sh honk-core --no-default-features --features ebpf,rprx,clash-api,native-ui,jemalloc
+
+          bin="target/x86_64-unknown-linux-musl/release/honk-core"
+          "$bin" --version
+          grep -aq 'index.html' "$bin"
+          ls -lh "$bin"
+
+      - name: Stage honk-core-x86_64-musl.tar.gz
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/dist"
+          stage="$RUNNER_TEMP/tar-stage/honk-core-x86_64-musl"
+          rm -rf "$dist" "$RUNNER_TEMP/tar-stage"
+          mkdir -p "$dist" "$stage"
+
+          cp "target/x86_64-unknown-linux-musl/release/honk-core" "$stage/"
+          cp LICENSE README.md "$stage/"
+          for edition in doona doona-lite; do
+            ui_dir="$HONK_DOONA_DIR"
+            [[ "$edition" != "doona-lite" ]] || ui_dir="${HONK_DOONA_DIR%/}-lite"
+            mkdir -p "$stage/$edition"
+            cp -r "$ui_dir"/{LICENSE,LICENSES,NOTICE,THIRD-PARTY-NOTICES.txt} "$stage/$edition/"
+          done
+
+          tar -czf "$dist/honk-core-x86_64-musl.tar.gz" -C "$RUNNER_TEMP/tar-stage" honk-core-x86_64-musl
+          ls -lh "$dist/honk-core-x86_64-musl.tar.gz"
+
+      - name: Package OpenWrt 25.12 x86_64 .apk via OpenWrt SDK container
+        run: |
+          set -euo pipefail
+
+          pkg_root="$RUNNER_TEMP/openwrt-feed"
+          pkg_dir="$pkg_root/honk"
+          out_dir="$RUNNER_TEMP/openwrt-out"
+          owrt_pkg_repo="$RUNNER_TEMP/daeuniverse-openwrt-packages"
+
+          rm -rf "$pkg_root" "$out_dir" "$owrt_pkg_repo"
+          mkdir -p "$pkg_dir/prebuilt" "$out_dir"
+          chmod 0777 "$out_dir"
+
+          # Pull exact files/ (honk.init, honk.config, honk.uci-defaults, config.dae)
+          # from daeuniverse/openwrt-packages so the .apk is 100% drop-in compatible
+          # with luci-app-honk and OpenWrt 25.12 apk.
+          git clone --depth 1 --filter=blob:none --sparse \
+            https://github.com/daeuniverse/openwrt-packages.git "$owrt_pkg_repo"
+          git -C "$owrt_pkg_repo" sparse-checkout set honk/files
+          cp -a "$owrt_pkg_repo/honk/files" "$pkg_dir/files"
+
+          cp "target/x86_64-unknown-linux-musl/release/honk-core" "$pkg_dir/prebuilt/honk-core"
+          chmod 0755 "$pkg_dir/prebuilt/honk-core"
+          cp LICENSE "$pkg_dir/prebuilt/LICENSE"
+          for edition in doona doona-lite; do
+            ui_dir="$HONK_DOONA_DIR"
+            [[ "$edition" != "doona-lite" ]] || ui_dir="${HONK_DOONA_DIR%/}-lite"
+            mkdir -p "$pkg_dir/prebuilt/$edition"
+            cp -r "$ui_dir"/{LICENSE,LICENSES,NOTICE,THIRD-PARTY-NOTICES.txt} "$pkg_dir/prebuilt/$edition/"
+          done
+
+          # Generate the OpenWrt Makefile matching daeuniverse/openwrt-packages/honk/Makefile
+          # (DEPENDS, conffiles, preinst, postinst, install, keep.d, geo dat symlinks),
+          # using the prebuilt static musl binary from the step above.
+          sed 's/^__TAB__/\t/' > "$pkg_dir/Makefile" <<'MAKEFILE'
+          PKG_DIR:=$(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+
+          include $(TOPDIR)/rules.mk
+
+          PKG_NAME:=honk
+          PKG_VERSION:=$(if $(HONK_VERSION),$(HONK_VERSION),0.1.0_beta8)
+          PKG_RELEASE:=1
+
+          PKG_LICENSE:=GPL-3.0-only
+          PKG_LICENSE_FILES:=LICENSE
+          PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
+
+          # Binary is already stripped by Cargo; skip sstrip on static musl Rust ELF.
+          RSTRIP:=:
+
+          include $(INCLUDE_DIR)/package.mk
+
+          define Package/honk
+            SECTION:=net
+            CATEGORY:=Network
+            SUBMENU:=Web Servers/Proxies
+            TITLE:=eBPF transparent proxy engine (honk-core) with embedded UI
+            URL:=https://github.com/rheatin/honk
+            LICENSE:=GPL-3.0-only
+            DEPENDS:=+libstdcpp +kmod-veth +kmod-sched-core +kmod-sched-bpf \
+                     +kmod-nft-core +kmod-nft-queue +kmod-nfnetlink-queue \
+                     +kmod-nf-conntrack +vmlinux-btf +v2ray-geoip +v2ray-geosite
+          endef
+
+          define Package/honk/description
+           honk is an eBPF transparent proxy engine (rheatin/honk fork with NFQUEUE
+           NLMSG_ERROR listener stability fix). honk-core embeds its eBPF object and
+           the pinned doona dashboard (native-ui), served at /ui on the native API.
+          endef
+
+          define Build/Prepare
+          __TAB__mkdir -p $(PKG_BUILD_DIR)
+          __TAB__$(CP) $(PKG_DIR)/prebuilt/. $(PKG_BUILD_DIR)/
+          endef
+
+          define Build/Compile
+          __TAB__true
+          endef
+
+          define Package/honk/conffiles
+          /etc/config/honk
+          /etc/honk/config.dae
+          endef
+
+          define Package/honk/preinst
+          #!/bin/sh
+          [ -z "$${IPKG_INSTROOT}" ] || exit 0
+          enabled="$$(uci -q get honk.config.enabled)"
+          [ -z "$$enabled" ] || echo "$$enabled" > /tmp/honk-autostart
+          exit 0
+          endef
+
+          define Package/honk/postinst
+          #!/bin/sh
+          [ -z "$${IPKG_INSTROOT}" ] || exit 0
+          case "$$(uci -q get honk.config.enabled)" in
+          1|on|true|yes|enabled) /etc/init.d/honk restart ;;
+          esac
+          exit 0
+          endef
+
+          define Package/honk/install
+          __TAB__$(INSTALL_DIR) $(1)/usr/bin
+          __TAB__$(INSTALL_BIN) $(PKG_BUILD_DIR)/honk-core $(1)/usr/bin/honk-core
+          __TAB__$(INSTALL_DIR) $(1)/usr/share/licenses/honk
+          __TAB__$(INSTALL_DATA) $(PKG_BUILD_DIR)/LICENSE $(1)/usr/share/licenses/honk/LICENSE
+          __TAB__$(CP) $(PKG_BUILD_DIR)/doona $(1)/usr/share/licenses/honk/doona
+          __TAB__$(CP) $(PKG_BUILD_DIR)/doona-lite $(1)/usr/share/licenses/honk/doona-lite
+          __TAB__$(INSTALL_DIR) $(1)/etc/init.d
+          __TAB__$(INSTALL_BIN) $(PKG_DIR)/files/honk.init $(1)/etc/init.d/honk
+          __TAB__$(INSTALL_DIR) $(1)/etc/config
+          __TAB__$(INSTALL_CONF) $(PKG_DIR)/files/honk.config $(1)/etc/config/honk
+          __TAB__$(INSTALL_DIR) $(1)/etc/uci-defaults
+          __TAB__$(INSTALL_BIN) $(PKG_DIR)/files/honk.uci-defaults $(1)/etc/uci-defaults/90-honk-autostart
+          __TAB__$(INSTALL_DIR) $(1)/etc/honk
+          __TAB__$(INSTALL_CONF) $(PKG_DIR)/files/config.dae $(1)/etc/honk/config.dae
+          __TAB__$(INSTALL_DIR) $(1)/lib/upgrade/keep.d
+          __TAB__printf '%s\n' '/etc/honk/data/' > $(1)/lib/upgrade/keep.d/honk
+          __TAB__$(INSTALL_DIR) $(1)/usr/share/honk
+          __TAB__$(LN) ../v2ray/geoip.dat $(1)/usr/share/honk/geoip.dat
+          __TAB__$(LN) ../v2ray/geosite.dat $(1)/usr/share/honk/geosite.dat
+          endef
+
+          $(eval $(call BuildPackage,honk))
+          MAKEFILE
+
+          chmod -R a+rX "$pkg_root"
+
+          docker run --rm \
+            -v "${pkg_root}:/feed:ro" \
+            -v "${out_dir}:/out" \
+            -e "HONK_VERSION=${{ steps.version.outputs.pkg_version }}" \
+            "${OPENWRT_SDK_IMAGE}" \
+            bash -euo pipefail -c '
+              cd /builder
+              cp -a /feed /builder/honk-feed
+              printf "src-link local /builder/honk-feed\n" > feeds.conf
+              ./scripts/feeds update local
+              ./scripts/feeds install -p local honk
+              echo "CONFIG_PACKAGE_honk=m" >> .config
+              make defconfig
+              HONK_VERSION="${HONK_VERSION}" make package/honk/compile V=s
+              mapfile -t apks < <(find bin/packages -type f -name "honk-*.apk" | sort)
+              if [ "${#apks[@]}" -ne 1 ]; then
+                echo "::error::Expected exactly 1 honk .apk, found ${#apks[@]}" >&2
+                find bin -type f || true
+                exit 1
+              fi
+              echo "Built APK: ${apks[0]}"
+              /builder/staging_dir/host/bin/apk adbdump "${apks[0]}" | head -n 60 || true
+              cp "${apks[0]}" /out/
+            '
+
+          mapfile -t built_apks < <(find "$out_dir" -maxdepth 1 -type f -name 'honk-*.apk' | sort)
+          if [ "${#built_apks[@]}" -ne 1 ]; then
+            echo "::error::Missing honk-*.apk in $out_dir" >&2
+            exit 1
+          fi
+
+          dist="$RUNNER_TEMP/dist"
+          cp "${built_apks[0]}" "$dist/"
+          apk_name="$(basename "${built_apks[0]}")"
+          echo "APK_NAME=${apk_name}" >> "$GITHUB_ENV"
+
+          (
+            cd "$dist"
+            sha256sum "$apk_name" honk-core-x86_64-musl.tar.gz | tee SHA256SUMS
+          )
+
+      - name: Publish rolling openwrt-latest GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          dist="$RUNNER_TEMP/dist"
+          notes="$RUNNER_TEMP/release-notes.md"
+          build_time="$(date -u '+%Y-%m-%d %H:%M UTC')"
+          honk_ver="$(target/x86_64-unknown-linux-musl/release/honk-core --version)"
+
+          cat > "$notes" <<EOF
+          Rolling OpenWrt ${OPENWRT_VERSION} \`x86_64\` build of \`rheatin/honk\` (synced with \`daeuniverse/honk:main\`, preserving the NFQUEUE \`NLMSG_ERROR\` listener stability fix).
+
+          ### Build Metadata
+          - **honk-core**: \`${honk_ver}\`
+          - **Commit**: \`${GITHUB_SHA}\`
+          - **Embedded UI**: \`doona ${{ steps.version.outputs.doona_version }}\` (standard + lite)
+          - **OpenWrt SDK**: \`${OPENWRT_SDK_IMAGE}\`
+          - **Built at**: ${build_time}
+
+          ### Assets & SHA-256
+          \`\`\`
+          $(cat "$dist/SHA256SUMS")
+          \`\`\`
+
+          ### Router Install / Upgrade (OpenWrt 25.12 \`x86_64\`)
+          \`\`\`sh
+          # Download + verify SHA-256, then install:
+          apk add --allow-untrusted ./${APK_NAME}
+          \`\`\`
+          EOF
+
+          # Move rolling tag to current commit (does not match v* or debug.* so upstream release.yml does not fire).
+          git tag -f "$RELEASE_TAG" "$GITHUB_SHA"
+          git push -f origin "refs/tags/${RELEASE_TAG}"
+
+          title="OpenWrt ${OPENWRT_VERSION} x86_64 (${{ steps.version.outputs.describe }})"
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            # Prune previous versioned honk-*.apk assets so only the latest APK is attached.
+            old_apks="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -E '^honk-.*\.apk$' || true)"
+            for asset in $old_apks; do
+              if [ "$asset" != "$APK_NAME" ]; then
+                gh release delete-asset "$RELEASE_TAG" "$asset" --yes
+              fi
+            done
+            gh release upload "$RELEASE_TAG" \
+              "$dist/$APK_NAME" \
+              "$dist/honk-core-x86_64-musl.tar.gz" \
+              "$dist/SHA256SUMS" \
+              --clobber
+            gh release edit "$RELEASE_TAG" --title "$title" --notes-file "$notes"
+          else
+            gh release create "$RELEASE_TAG" \
+              "$dist/$APK_NAME" \
+              "$dist/honk-core-x86_64-musl.tar.gz" \
+              "$dist/SHA256SUMS" \
+              --title "$title" \
+              --notes-file "$notes" \
+              --prerelease
+          fi
+
+          {
+            echo "### Published \`${RELEASE_TAG}\`"
+            echo ""
+            echo "- APK: \`${APK_NAME}\`"
+            echo "- Tarball: \`honk-core-x86_64-musl.tar.gz\`"
+            echo "- Version: \`${honk_ver}\`"
+            echo '```'
+            cat "$dist/SHA256SUMS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

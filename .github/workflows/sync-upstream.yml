@@ -1,0 +1,97 @@
+name: Sync Upstream (daeuniverse/honk)
+
+on:
+  schedule:
+    # Daily at 19:30 UTC (03:30 UTC+8)
+    - cron: '30 19 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Merge upstream daeuniverse/honk:main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT || github.token }}
+
+      - name: Fetch and merge upstream/main
+        id: sync
+        run: |
+          set -euo pipefail
+
+          git remote add upstream https://github.com/daeuniverse/honk.git
+          git fetch --no-tags upstream main
+
+          upstream_sha="$(git rev-parse upstream/main)"
+          upstream_short="$(git rev-parse --short upstream/main)"
+          head_before="$(git rev-parse HEAD)"
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already up to date with daeuniverse/honk:main (${upstream_short})."
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Upstream Sync: Up to date"
+              echo ""
+              echo "- Upstream \`daeuniverse/honk:main\`: \`${upstream_short}\`"
+              echo "- Fork \`main\`: \`$(git rev-parse --short HEAD)\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          ahead_count="$(git rev-list --count HEAD..upstream/main)"
+          echo "Upstream is ahead by ${ahead_count} commit(s) (${upstream_short}); merging into main..."
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if ! git merge --no-edit --no-ff -m "chore(sync): merge daeuniverse/honk:main (${upstream_short})" upstream/main; then
+            echo "::error::Merge conflict while syncing daeuniverse/honk:main (${upstream_short}) — manual resolution required."
+            git status --short || true
+            echo "Conflicted files:"
+            git diff --name-only --diff-filter=U || true
+            git merge --abort || true
+            exit 1
+          fi
+
+          if ! git push origin main; then
+            if git diff --name-only "${head_before}..HEAD" -- .github/workflows/ | grep -q .; then
+              echo "::error::Push rejected because upstream commits modified .github/workflows/. Add a repo+workflow PAT as secret SYNC_PAT or merge locally."
+            else
+              echo "::error::Failed to push merged main to origin (never force-pushing)."
+            fi
+            exit 1
+          fi
+
+          new_head="$(git rev-parse HEAD)"
+          echo "merged=true" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=${upstream_sha}" >> "$GITHUB_OUTPUT"
+          echo "new_head=${new_head}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Upstream Sync: Merged ${ahead_count} commit(s)"
+            echo ""
+            echo "- Upstream \`daeuniverse/honk:main\`: \`${upstream_short}\`"
+            echo "- Fork \`main\`: \`${head_before:0:8}\` -> \`${new_head:0:8}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Trigger OpenWrt APK release build
+        if: steps.sync.outputs.merged == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT || github.token }}
+        run: |
+          set -euo pipefail
+          gh workflow run openwrt-apk.yml --ref main
+          echo "Triggered openwrt-apk.yml on main (${{ steps.sync.outputs.new_head }})."
