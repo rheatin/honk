@@ -158,10 +158,10 @@ jobs:
           - {target: x86_64-unknown-linux-musl, runner: ubuntu-24.04, suffix: "-stock", variant: clash-api, name_suffix: "-clash-api"}
           - {target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm, suffix: "", variant: clash-api, name_suffix: "-clash-api"}
           - {target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm, suffix: "-stock", variant: clash-api, name_suffix: "-clash-api"}
-          - {target: x86_64-unknown-linux-musl, runner: ubuntu-24.04, suffix: "", variant: native-api, name_suffix: "-native-api"}
-          - {target: x86_64-unknown-linux-musl, runner: ubuntu-24.04, suffix: "-stock", variant: native-api, name_suffix: "-native-api"}
-          - {target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm, suffix: "", variant: native-api, name_suffix: "-native-api"}
-          - {target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm, suffix: "-stock", variant: native-api, name_suffix: "-native-api"}
+          - {target: x86_64-unknown-linux-musl, runner: ubuntu-24.04, suffix: "", variant: native-ui, name_suffix: "-native-ui"}
+          - {target: x86_64-unknown-linux-musl, runner: ubuntu-24.04, suffix: "-stock", variant: native-ui, name_suffix: "-native-ui"}
+          - {target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm, suffix: "", variant: native-ui, name_suffix: "-native-ui"}
+          - {target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm, suffix: "-stock", variant: native-ui, name_suffix: "-native-ui"}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -213,7 +213,7 @@ jobs:
           sudo apt-get -o Acquire::Retries=5 install -y cmake libclang-dev
 
       - name: Fetch doona for the embedded UI
-        if: matrix.variant == 'full'
+        if: matrix.variant == 'full' || matrix.variant == 'native-ui'
         run: |
           set -euo pipefail
           dir=$(ci/fetch-doona.sh)
@@ -229,7 +229,7 @@ jobs:
           case "${{ matrix.variant }}" in
             full) features=clash-api,native-ui ;;
             clash-api) features=clash-api ;;
-            native-api) features=native-api ;;
+            native-ui) features=native-ui ;;
             *) printf 'unknown variant: %s\n' "${{ matrix.variant }}" >&2; exit 1 ;;
           esac
           features="ebpf,rprx,$features"
@@ -255,7 +255,7 @@ jobs:
           cp LICENSE README.md "dist/$name/"
           # Both editions keep their own notices. Their GPL-3.0-only license must
           # match the top-level LICENSE; lean variants embed neither edition.
-          if [[ "${{ matrix.variant }}" == full ]]; then
+          if [[ "${{ matrix.variant }}" == full || "${{ matrix.variant }}" == native-ui ]]; then
             for edition in doona doona-lite; do
               ui_dir="$HONK_DOONA_DIR"
               [[ "$edition" != doona-lite ]] || ui_dir="${HONK_DOONA_DIR%/}-lite"
