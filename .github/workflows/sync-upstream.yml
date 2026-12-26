@@ -93,5 +93,5 @@ jobs:
           GH_TOKEN: ${{ secrets.SYNC_PAT || github.token }}
         run: |
           set -euo pipefail
-          gh workflow run openwrt-apk.yml --ref main
+          gh workflow run openwrt-apk.yml -R "${{ github.repository }}" --ref main
           echo "Triggered openwrt-apk.yml on main (${{ steps.sync.outputs.new_head }})."
