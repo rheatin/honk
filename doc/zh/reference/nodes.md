@@ -39,9 +39,10 @@ Node 模型包含下列字段。分享链接会从协议方案、userinfo、地�
 | `sni` | string? | `null` | TLS 服务端名称；非空的 `sni` 与 `peer` 必须一致，未被传输层使用的 `host` 作为回退值。 |
 | `tls_alpn` | string[] | `[]` | AnyTLS 与 TCP 传输的 Trojan/VMess/VLESS 使用的裸 TCP TLS ALPN 名称。见 [`tls_alpn`](#tls_alpn)。 |
 | `skip_cert_verify` | bool | `false` | 由 `allowInsecure`、`allow_insecure` 和 `insecure` 声明得出的证书校验旁路。见 [`skip_cert_verify`](#skip_cert_verify)。 |
-| `ech_enabled` | bool | `false` | 存在静态 ECH 配置，或 `ech=1`/`true`。 |
+| `ech_enabled` | bool | `false` | 存在静态 ECH 配置，或 `ech=1`/`true`/`<domain>`。 |
 | `ech_config` | string? | `null` | 来自 `ech_config` 或 `echconfig` 的 Base64 ECHConfigList。 |
 | `ech_config_path` | string? | `null` | 结构化 loader 中指向 base64 ECHConfigList 的路径；不是分享链接查询参数。 |
+| `ech_query_server_name` | string? | `null` | 动态 ECH 的 HTTPS 记录查询名。要求 `ech_enabled: true`，且不能同时设置静态列表或路径。 |
 | `reality_public_key` | string? | `null` | 来自 `pbk` 的 REALITY X25519 public key。 |
 | `reality_short_id` | string? | `null` | 来自 `sid` 的 REALITY short ID。 |
 | `reality_spider_x` | string? | `null` | 存储的 `spx`；REALITY 链接默认设为 `/`。 |
@@ -76,7 +77,7 @@ Node 模型包含下列字段。分享链接会从协议方案、userinfo、地�
 | `wg_keepalive` | u16? | null | Persistent keepalive 秒数；`0` 表示关闭 |
 | `wg_reserved` | byte[3]? | null | WARP 客户端标识；driver 将其保留在报文头第 1–3 字节；全零等同于省略 |
 | `wg_allowed_ips` | CIDR string[] | `["0.0.0.0/0", "::/0"]` | 唯一 peer 的目的/来源前缀；派生身份前掩码主机位、排序并去重；显式空列表会拒绝 |
-| `wg_tcp_congestion_control` | string? | `cubic`（省略） | 隧道内 TCP 拥塞控制：`cubic`（默认，序列化时省略）或 `bbr`（BBRv3，不含 ECN）。仅 WireGuard 支持；其他协议会告警并剥离。不参与节点身份派生；热重载修改该字段会替换活动隧道且不计为节点失败。 |
+| `wg_tcp_congestion_control` | string? | `bbr`（省略） | 隧道内 TCP 拥塞控制：`bbr`（默认，不含 ECN 的 BBRv3，序列化时省略）或 `cubic`。仅 WireGuard 支持；其他协议会告警并剥离。不参与节点身份派生；热重载修改该字段会替换活动隧道且不计为节点失败。 |
 | `mark` | u32? | `null` | 结构化模型中的出站 `SO_MARK`；不是 dae 分享链接查询参数。 |
 | `tags` | string[] | `[]` | 分类元数据；不是 dae 分享链接查询参数。 |
 | `subscription_id` / `group_id` | UUID? | `null` | 导入与运行时归属元数据。 |
@@ -295,6 +296,8 @@ VMess JSON 的 `ps` 备注缺失或为空时，节点先以 `vmess-{host}` 通�
 ```text
 protocol|host|port|credential-fingerprint|dial-shape
 ```
+
+启用端口跳跃的 Hysteria2 节点不使用 `port`，改用跳跃端口集合，因为拨号时不会用到 `port`。
 
 凭据指纹遵循各 handler 的字段优先级。拨号形态包含：
 
@@ -851,6 +854,7 @@ REALITY 不使用 CA 校验或 `skip_cert_verify`。目标 TLS 记录的缓冲�
 | `ech_config=<base64>` / `echconfig=<base64>` | 静态 ECHConfigList；隐含 `ech_enabled` 且优先 |
 | `ech_config_path` | 结构化 loader 文件路径；两者同时存在时 `ech_config` 优先 |
 | `ech=1` / `ech=true` | 没有静态配置时开启 DNS HTTPS-RR 发现 |
+| `ech=<domain>` | `ech=owner.example` 指定查询 `owner.example` 的 HTTPS 记录，不更改连接地址、内部 SNI 或证书校验名称。IP 地址仍按 IP SAN 校验。VMess 使用地址形式的链接导出该选项。 |
 
 `ech_config` 和 `ech_config_path` 文件的内容是 Base64 文本，标准或 URL-safe 均可，填充可选；文件不能是二进制 ECHConfigList。读取或解码失败会使节点被拒绝，不会回退到发现。
 
@@ -860,9 +864,14 @@ REALITY 不使用 CA 校验或 `skip_cert_verify`。目标 TLS 记录的缓冲�
 - `ech=<base64>` 也能指定静态列表。空 `ech`、`0` 和 `false` 关闭发现，不支持解析器 URL。
 - 这三个参数值中的 `+` 与 `%2B` 都表示加号，`%20` 表示空格。其他参数值仍按表单解码。
 
+不支持 TLS 的分享链接（如 SOCKS5、Shadowsocks、WireGuard）拒绝 `ech_config`、`echconfig` 和启用 ECH 的 `ech` 值。扁平结构化配置则按原规则剥离不属于该协议的字段并告警。支持 TLS 但未启用的明文流和 REALITY 节点都拒绝显式查询名。指定查询名后不预连、保温或复用裸 TCP，仍可复用已完成握手的 Trojan 就绪流。
+
 明文流不能启用 ECH。QUIC 与 AnyTLS 即使扁平字段 `tls` 为假也使用 TLS。REALITY 忽略外部 ECH 文件，但仍校验内联内容。
 真实 ECH 被拒后握手失败，不降级重试。无法选出受支持的配置时，`utls` 发送 ECH GREASE。
-发现使用引导解析器或系统首个域名服务器，IP 字面量跳过发现。畸形响应按未命中缓存五分钟，套接字保护被拒仍会中止拨号。
+
+查询名至少包含两个 ASCII 标签，末尾不能有点。每个标签由 1–63 个字母、数字或连字符组成，首尾不能是连字符。总长不超过 253 字节。不接受 IP 字面量、空白、十进制或十六进制数字结尾、解析器 URL 或 `域名+https://…`。导入时将 ASCII 字母转为小写。
+
+`Node::derive_id()` 在 ALPN 派生后用显式查询名派生子 UUID，省略时保留原 ID。QUIC 将不同查询名与默认发现的会话票据分开存放。默认发现使用 TLS 服务器名，尽力模式跳过 IP 字面量。显式查询名要求拨号时已有[直连加密上游](./dns.md#ech-发现ech_upstream)；缺少 `dns.ech_upstream` 时，在 DNS 查询或传输层操作前本地拒绝，不计为节点故障。
 
 ## WireGuard
 
@@ -879,7 +888,7 @@ REALITY 不使用 CA 校验或 `skip_cert_verify`。目标 TLS 记录的缓冲�
 | `reserved` | `wg_reserved` | `client_id`、`client-id`；三个逗号分隔的十进制字节，或解码后恰好三个字节的 base64 |
 | `allowedips` | `wg_allowed_ips` | `allowed_ips`、`allowed-ips`；逗号分隔 IP/CIDR，省略时默认两个全路由前缀 |
 | `udp` | `network` | `1`/`true` 允许，`0`/`false` 关闭；若同时给出数据包 `network` 则必须一致 |
-| `tcp_congestion_control` | `wg_tcp_congestion_control` | `tcp-congestion-control`；不区分大小写的 `cubic`（默认，编码分享链接时省略）或 `bbr` |
+| `tcp_congestion_control` | `wg_tcp_congestion_control` | `tcp-congestion-control`；不区分大小写的 `bbr`（默认，编码分享链接时省略）或 `cubic` |
 
 WireGuard query 别名忽略 ASCII 大小写。缺少本地地址时不会编造地址。URI `peers` payload 与 AmneziaWG 线协议混淆参数不受支持，不会静默降级。端点使用既有 Node host/port 字段。Mihomo `peers` 与 sing-box endpoint 映射见[订阅参考](./subscription.md)。
 
@@ -936,7 +945,7 @@ honk 按常规方式连接入口。后续各跳使用前一跳提供的流或 UD
 
 AnyTLS 和 WireGuard 只能作入口。VMess 与 VLESS 各跳需要启用 `rprx`。
 
-honk 按常规方式解析入口服务器。流式后续跳的服务器域名交由前一跳解析。后置 QUIC 经过应用层代理时，由该代理远端解析服务器域名，跳频时也一样；经过 WireGuard 入口时，必须使用 IP 字面量或显式固定的地址。两种路径都不会回退到本地 DNS 或直连。后续跳拒绝按域名发现 ECH；静态 ECH、IP 字面量 TLS 服务器名和 REALITY 不需要该查询。
+honk 按常规方式解析入口服务器。流式后续跳的服务器域名交由前一跳解析。后置 QUIC 经过应用层代理时，由该代理远端解析服务器域名，跳频时也一样；经过 WireGuard 入口时，必须使用 IP 字面量或显式固定的地址。两种路径都不会回退到本地 DNS 或直连。后续跳拒绝需要 DNS 查询的 ECH 发现。即使 TLS 服务器名是 IP 字面量，显式查询名仍需 DNS。静态 ECH 和 REALITY 不需要该查询。
 
 链式节点没有自己的服务器地址、端口、凭据或分享链接。dae 声明和扁平 JSON、YAML、TOML 的 `hops` 列表都按入口到出口的顺序引用 2–4 个节点名。配置组装后，从协议 `chain` 和按顺序解析出的各实体节点 ID 派生[链 ID](#节点身份)。只改链名，或只改某一跳的名称并同步更新引用，都会保留链 ID。替换任一跳且改变该跳的实体节点 ID（例如更新地址、凭据或协议），或改变各跳 ID 的顺序、数量，都会生成新的链 ID。两条链的各跳 ID 及顺序相同时，配置会以 `duplicate-node-id` 被拒绝。普通节点的 ID 规则保持不变。
 

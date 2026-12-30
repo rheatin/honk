@@ -466,7 +466,7 @@ the deadline. Only a matching truncated reply permits TCP with the remaining
 time. Match ID, response bit, opcode and the single question. Accept IN
 addresses only for the queried name or its CNAME chain. After the first
 nonempty answer, wait up to 500 ms for the secondary family or 1000 ms for
-the preferred family. HTTPS records for ECH use the same bounded exchange.
+the preferred family. Best-effort HTTPS lookups for ECH use the same bounded exchange.
 
 After resolution, `src/address_race.rs` schedules proxy-server TCP
 `connect_marked` and shared QUIC `QuicClient` attempts with stable IPv4/IPv6
@@ -497,8 +497,7 @@ replaces PKI.
   classic X25519 shares, Chrome-derived sigalgs/curves/ciphers, brotli
   certificate compression, ALPS-h2, and ECH GREASE. This is protocol emulation,
   not a claim of complete Chrome identity. Per-node ECH uses `ech_config` /
-  `ech_config_path`. Discovery uses DNS HTTPS records and remains best-effort
-  and fail-open; an explicit server ECH rejection fails closed.
+  `ech_config_path`. Dynamic discovery requires ECH when `dns.ech_upstream` is configured. A real ECH rejection fails closed.
   `build_reality_connector(chrome)` replaces PKI with post-handshake ed25519
   authentication in `reality.rs`, permits TLS 1.3 only, and never offers REALITY
   resumption. REALITY necessarily adds ed25519 to the signature list, another
@@ -536,20 +535,14 @@ browser identity.
 ### ECH and certificate pins
 
 TCP and QUIC share a structural check of the list and each known entry before BoringSSL selects a configuration. Unknown versions are skipped by length.
-QUIC loads explicit material before preparing TLS and discovers keys only after validating the effective server name. IP literals never trigger discovery.
+QUIC loads explicit material before preparing TLS and discovers keys only after validating the effective server name.
 Offline validation captures only files the active handshake uses. An inline list masks the file; REALITY grants no file access.
 
 A node can provide a static ECHConfigList inline or by file. Invalid explicit
 configuration fails registry construction. A server-side `ECH_REJECTED` is
 fail-closed; offered retry configs are logged but not persisted.
 
-When only ECH discovery is enabled, the connector queries DNS HTTPS records at
-connect time through the bootstrap path. Positive results follow a bounded
-record TTL, and negative results cache for five minutes. Discovery is
-best-effort and fail-open: a lookup failure means no real ECH for that
-connection, while Chrome mode can still send ECH GREASE.
-
-Malformed lists from HTTPS records are cached as misses for 300 seconds. Socket protection refusals propagate instead of falling back.
+Dynamic [ECH discovery](../reference/dns.md#ech-discovery-ech_upstream) queries the TLS name or `ech_query_server_name` without changing TLS identity. An explicit owner requires `dns.ech_upstream` before endpoint I/O. With this encrypted direct leaf, TCP and QUIC require ECH acceptance; later hops refuse discovery even with an IP TLS name, never querying locally. Only default discovery without the leaf uses best-effort bootstrap DNS. Socket protection refusals always propagate.
 
 `pinSHA256` (`tls_pin_sha256`) compares the SHA-256 digest of the leaf certificate and replaces
 both PKI chain validation and hostname validation. An invalid pin fails closed.
@@ -1346,13 +1339,15 @@ One owner task per tunnel runs the outer socket, decryption, transmit pulls and 
   unauthenticated junk can pin (`FORCE` ignores `rmem_max`) and the standing latency of a saturated owner (a full
   128 MiB queue is ~150 ms at 5 Gbit/s; a 256 MiB request never drops but queues 200+ ms). The effective size is
   logged at debug level.
-- Each receive batch takes one `Instant`; every `Stack::receive` of that batch uses it. `decapsulate` runs per
-  datagram (looping on `WriteToNetwork`), the inner source must lie inside the peer's allowed IPs, then the packet
-  enters the stack. `Rx::Datagram` payloads are copied into the association's bounded queue (256 datagrams, full
-  drops, buffers recycled). The lock is held for at most 64 packets, in both directions.
-- After a batch the owner drains `poll_event` to wake flow wakers, pulls `poll_transmit` (at most 64 per pass),
-  encrypts into one back-to-back output buffer and sends it. It sleeps until the earlier of the stack's
-  `poll_timeout()` and the next 250 ms boringtun timer tick.
+- Each owner lock hold has one `Instant` for `Stack::receive` and one 64-packet budget shared by RX, TX,
+  replies and timer output. Before each RX segment the owner reserves budget for an immediate reply, releasing
+  and reacquiring the lock if needed. Even a deferred reply counts.
+- The owner calls `decapsulate` per datagram and checks the inner source against the peer's allowed IPs before
+  delivery. Each association queues up to 256 `Rx::Datagram` payloads, drops overflow and recycles buffers.
+- The owner services a retained reply before timers, drains queued boringtun output and uses the remaining
+  budget for `poll_transmit_scratch`. It drains `poll_event` and swaps output buffers under the lock, then
+  wakes flows and sends outside it. With no work pending, it waits for input, notification or the earliest
+  deadline (`poll_timeout()`, the 250 ms boringtun tick or idle expiry).
 - WARP reserved bytes are written into header bytes 1..3 of every outgoing datagram after encryption and zeroed on
   every incoming datagram before `decapsulate`; the Noise MACs never see them.
 - A datagram from a new source address that authenticates updates the outer endpoint (roaming). A handshake cookie
@@ -1427,12 +1422,17 @@ end by idling out, and production only reaches it through dials that carry no ru
 
 ### Limits
 
-Per-flow limits are the `Stack` defaults: 8 MiB receive and 6 MiB send buffers; an idle flow holds at most one lazily
-allocated chunk per direction. The stack's `max_flows` (4096, shared by TCP and UDP) is further bounded by the
-per-flow floors (about 33 KiB each) that fit in the process budget. The outer output buffer carries at most 256
-datagrams per pass and is capped at 256 KiB, so a jumbo MTU does not pin megabytes per tunnel.
+TCP uses the `Stack` defaults: 8 MiB receive and 6 MiB send buffers; an idle flow holds at most one lazily
+allocated chunk per direction. TCP and UDP share 4096 slots per tunnel (`max_flows`). Each TCP flow also
+needs a floor of about 33 KiB from the process budget.
 
-Memory is bounded process-wide. honk-core sets the share once at startup (`proxy::wireguard::init_memory_share`,
+Application UDP can use at most 256 of the 258 slots in each `OutBuf`, leaving two slots and 2 × 148 bytes for
+control: a retained reply and a timer packet or handshake initiation. The next datagram needs `MTU + 32`
+bytes beyond that reserve. While a boringtun drain is pending (e.g. after session renewal), the driver sets
+aside one more slot (leaving 255) and another `MTU + 32` bytes. Either limit can cause `WouldBlock`.
+
+The process budget covers stack commitments, not RSS. honk-core sets the share once at startup
+(`proxy::wireguard::init_memory_share`,
 from `ResourceBudget.wireguard_memory`: one eighth of RAM, within 64 MiB..4 GiB, 256 MiB if RAM is unknown). The
 share becomes one `honk_netstack::MemoryBudget` that every tunnel's stack uses (`Config::shared_budget`), and each
 stack's own `memory_limit` is the share too: flows are charged lock-free to the budget wherever they are, so one busy
@@ -1440,10 +1440,13 @@ tunnel may use all of it while many idle ones cost only their floors, and the st
 exceed the share. A flow admitted under the budget keeps its floor, so it progresses when the budget is exhausted;
 a new flow then fails with a local `Capacity` rejection.
 
-What the budget cannot see is a tunnel's fixed cost, so the registry also bounds live tunnels at `share / 4 MiB`,
-between 1 and 128. The cost is computed from the code: the receive scratch (64 KiB), the GRO batch (8 x 64 KiB), the
-output batch (64 x about 1.5 KiB) and the segment table total about 0.7 MiB, a stack without flows holds nothing
-else, and 4 MiB leaves room for the socket, the task and the tunnel state. That is 16 tunnels at the 64 MiB minimum
+Outside that budget, each tunnel reuses one 16-slot `recvmmsg` batch (65,535 bytes per slot with GRO,
+otherwise `clamp(MTU + 64, 2048, 65535)`). Scratch space is 65,567 bytes for decapsulation and one inner MTU
+for outbound plaintext. Only ciphertext output is double-buffered: each `OutBuf` has `min(64 × (MTU + 48), 256 KiB)`
+bytes and a table of 258 `u32` lengths. With GRO and the default MTU of 1420 these buffers total about 1.25 MiB.
+
+Each registry limits live tunnels to `share / 4 MiB`, clamped to 1..128. The 4 MiB estimate leaves room for the
+socket, task and tunnel state; it is not a per-tunnel allocation. That is 16 tunnels at the 64 MiB minimum
 share, 64 at 256 MiB and 128 from 512 MiB (the cap is there because each tunnel holds a descriptor outside the control
 plane's partition). The kernel receive queue is not counted: it is a limit, not an allocation, and what honest peers
 have in flight is bounded by the budget. Junk from the network can fill it, up to 128 MiB of kernel memory per

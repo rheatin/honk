@@ -373,7 +373,7 @@ idle maintenance 负责，没有新增协议 janitor，也不产生逐包 teleme
 
 ### 带 mark socket 与名称解析
 
-`crates/honk-outbound/src/bootstrap.rs` 提供与 dae `bootstrap_resolver` 对应的进程级解析，`util::connect_marked` 和 QUIC 建立路径都会调用它。ECH 的 raw-query 发现由 `tls::discover_ech_config` 调用 `query_ech_config`。
+`crates/honk-outbound/src/bootstrap.rs` 提供与 dae `bootstrap_resolver` 对应的进程级解析，`util::connect_marked` 和 QUIC 建立路径都会调用它。仅尽力发现通过 `query_ech_config` 走 bootstrap 解析。
 
 `util.rs` 集中创建出站 socket：
 
@@ -455,18 +455,14 @@ REALITY；REALITY 用自己的握手后检查替代 PKI。
 ### ECH 与证书 pin
 
 TCP 和 QUIC 在 BoringSSL 选择配置前共用列表和已知条目的结构校验，按长度跳过未知版本。
-QUIC 在准备 TLS 前加载显式配置，校验有效服务器名称后才尝试发现。IP 字面量不触发发现。
+QUIC 在准备 TLS 前加载显式配置，校验有效服务器名称后才尝试发现。
 离线校验只捕获握手实际使用的文件。内联列表遮蔽文件，REALITY 不授权读取。
 
 节点可以内联提供静态 ECHConfigList，也可以通过文件提供。显式配置无效时，registry
 构建会失败。服务端返回 `ECH_REJECTED` 时 fail-closed；服务端提供的 retry config
 会记录日志，但不持久化。
 
-只启用 ECH discovery 时，connector 会在连接期间通过 bootstrap 路径查询 DNS HTTPS
-记录。正结果采用受限的记录 TTL，负结果缓存五分钟。discovery 是 best-effort，采用
-fail-open：查询失败时，这条连接不使用真实 ECH，Chrome 模式仍可发送 ECH GREASE。
-
-HTTPS 记录中的畸形列表按未命中缓存 300 秒。套接字保护拒绝会向上传递，不走回退。
+动态 [ECH 发现](../reference/dns.md#ech-发现ech_upstream) 查询 TLS 服务器名或 `ech_query_server_name`，不改变 TLS 身份。显式查询名要求在端点 I/O 前已有 `dns.ech_upstream`。配置该直连加密上游后，TCP 和 QUIC 均要求对端接受 ECH；后续跳不在本机查询，即使 TLS 名为 IP 字面量也拒绝发现。只有未配置该上游的默认发现才通过 bootstrap 解析尽力查询。套接字保护拒绝始终向上传递。
 
 `pinSHA256`，对应 `tls_pin_sha256`，会比较叶证书的 SHA-256 digest，并替代 PKI
 chain 校验和主机名校验。无效 pin 一律 fail-closed。TCP TLS 和 QUIC crypto
@@ -1055,11 +1051,13 @@ UDP 为 `WgUdpTransport`）直接加锁调用 `tcp_read`/`tcp_write`/`udp_send`�
   初始的 8 MiB：200 个并发 16 MiB 下载曾使其溢出（丢掉 1.4–2.4 % 的数据报，每次都是对随机某条流的丢包信号，丢 SYN 则停顿一秒），
   64 MiB 时仅丢 0–0.6 %。上限同时约束了未认证垃圾包能占用的内核内存（`FORCE` 无视 `rmem_max`）与 owner 饱和时的常驻延迟
   （128 MiB 队列满时在 5 Gbit/s 下约 150 ms；请求 256 MiB 虽不丢包，但排队 200 ms 以上）。生效大小以 debug 级别记录。
-- 每个接收批次只取一次 `Instant`，该批次所有 `Stack::receive` 共用它。逐个数据报 `decapsulate`（遇 `WriteToNetwork` 循环），
-  内层源地址必须落在 peer 的 allowed IPs 内，随后进入栈。`Rx::Datagram` 载荷被复制到关联自己的有界队列（256 个数据报，满则丢弃，缓冲复用）。
-  两个方向每次持锁最多处理 64 个包。
-- 批次之后 owner 排空 `poll_event` 唤醒流的 waker，拉取 `poll_transmit`（每轮最多 64 个），加密到同一块连续输出缓冲后发送；
-  睡眠到栈的 `poll_timeout()` 与下一次 250 ms boringtun 定时器 tick 中较早者。
+- owner 每次持锁期间，所有 `Stack::receive` 共用一个 `Instant`，收包、发包、回复和定时器产生的包合计不超过 64 个。
+  处理每个接收段前要为即时回复留出余量，不足时先释放锁再重新获取。即使回复推迟发送也要计数。
+- 逐个数据报调用 `decapsulate`，内层源地址必须落在 peer 的 allowed IPs 内才能进入栈。
+  每个关联的队列最多保存 256 个 `Rx::Datagram` 载荷，满则丢弃，缓冲复用。
+- owner 先处理暂存的回复，再处理定时器和 boringtun 排队的输出，把剩余预算交给 `poll_transmit_scratch`。
+  在锁内排空 `poll_event` 并交换输出缓冲区，解锁后唤醒流并发送。无待处理工作时，等待输入、通知或最早的期限
+  （`poll_timeout()`、250 ms 的 boringtun 定时器或空闲超时）。
 - WARP reserved 字节在加密之后写入每个外发数据报的头部第 1..3 字节，并在每个入站数据报 `decapsulate` 之前清零；Noise MAC 从不看到它们。
 - 来自新源地址且通过认证的数据报会更新外层端点（漫游）。握手 cookie reply（负载过高时对仅 mac1 有效的消息回复）既不回应，也不算认证。
 - 会话建立之前，owner 在第一次发送后 1 秒、再过 2 秒重发 initiation，之后交给 boringtun（`REKEY_TIMEOUT` 5 秒，总共 90 秒）。
@@ -1106,17 +1104,24 @@ owner 任务属于 registry 而不属于任何节点的 task owner（无论是�
 
 ### 限制
 
-每流限制沿用 `Stack` 默认值：8 MiB 接收与 6 MiB 发送缓冲；空闲流每方向最多持有一个惰性分配的 chunk。栈的 `max_flows`（4096，TCP 与 UDP 共享）
-还受进程预算里能放下的每流 floor（各约 33 KiB）数限制。外层输出缓冲每轮最多承载 256 个数据报，并限制在 256 KiB，大 MTU 不会让每条隧道固定占用数 MB。
+TCP 沿用 `Stack` 默认值：8 MiB 接收与 6 MiB 发送缓冲；空闲流每个方向最多持有一个惰性分配的 chunk。
+每条隧道的 TCP 和 UDP 共享 4096 个槽位（`max_flows`）。每条 TCP 流还要从进程预算中预留约 33 KiB 的 floor。
 
-内存在进程级有界。honk-core 启动时设置一次份额（`proxy::wireguard::init_memory_share`，取自 `ResourceBudget.wireguard_memory`：
+每个 `OutBuf` 的 258 个槽位中，应用 UDP 最多使用 256 个。另留 2 个槽位和 2 × 148 字节给控制包：一个暂存的回复和一个定时器包或握手发起包。
+接纳下一个数据报还需 `MTU + 32` 字节。若要继续排空 boringtun 的队列（如会话续期后），再预留 1 个槽位（应用最多用 255 个）和
+`MTU + 32` 字节。槽位或字节不足都会返回 `WouldBlock`。
+
+进程预算约束的是栈承诺的内存，不是 RSS。honk-core 启动时设置一次份额（`proxy::wireguard::init_memory_share`，取自 `ResourceBudget.wireguard_memory`：
 内存的 1/8，限制在 64 MiB..4 GiB，内存未知时 256 MiB）。该份额成为一个 `honk_netstack::MemoryBudget`，所有隧道的栈都使用它
 （`Config::shared_budget`），每个栈自己的 `memory_limit` 也等于份额：流无论位于哪条隧道，都无锁地向预算计费，因此一条繁忙的隧道可以用满它，
 许多空闲隧道只占各自的 floor，各栈的承诺之和永远不会超过份额。预算内被接纳的流保有自己的 floor，预算耗尽时仍能推进；
 此后的新流以本地 `Capacity` 拒绝失败。
 
-预算看不到的是隧道的固定开销，所以 registry 另把活动隧道数限制为 `share / 4 MiB`，并夹在 1 到 128 之间。该开销按代码计算：接收 scratch（64 KiB）、
-GRO 批次（8 x 64 KiB）、输出批次（64 x 约 1.5 KiB）与分段表合计约 0.7 MiB，没有流的栈不再持有其他内存，4 MiB 为 socket、任务与隧道状态留出余量。
+每条隧道在预算外复用一组 16 个 `recvmmsg` 接收槽位，启用 GRO 时每槽 65,535 字节，否则为 `clamp(MTU + 64, 2048, 65535)` 字节。
+解封装和发送端的明文暂存区分别为 65,567 字节和一个内层 MTU。只有密文输出采用双缓冲。
+每个 `OutBuf` 有 `min(64 × (MTU + 48), 256 KiB)` 字节和一张含 258 个 `u32` 的长度表。启用 GRO 且使用默认 MTU 1420 时，这些缓冲区合计约 1.25 MiB。
+
+每个注册表的活动隧道上限为 `share / 4 MiB`，限制在 1 到 128 之间。4 MiB 是为套接字、任务和隧道状态留有余量的估算值，不是每条隧道的固定配额。
 即 64 MiB 最小份额下 16 条，256 MiB 下 64 条，512 MiB 起 128 条（设上限是因为每条隧道在控制面描述符分区之外占用一个描述符）。
 内核接收队列不计入：它是上限而不是分配，诚实 peer 的在途数据又受预算约束。来自网络的垃圾包可以把它填满，每条隧道最多 128 MiB 内核内存
 （64 MiB 的请求被内核按两倍执行），这是不丢弃合法突发流量的代价。到达隧道上限时，最旧的未使用隧道（没有还能承载数据的流、没有 warm 持有者、
